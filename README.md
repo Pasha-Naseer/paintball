@@ -124,6 +124,8 @@ Each subsequent wave increases the number of enemies:
 - Wave 3: 11 enemies
 - Wave 4: 13 enemies
 - And so on.
+- Every 10 waves you get a new boss
+- after wave ten you have unlimited access to your weapons
 
 Enemies also become stronger as the waves progress, making survival increasingly challenging.
 
