@@ -41,7 +41,7 @@ The game currently features two weapons with different damage, magazine capacity
 <details>
 <summary>Weapon specifications</summary>
 
-- Damage: 25 per bullet
+- Damage: 34 per bullet
 - Magazine: 24 rounds
 - Fire delay: 0.14 seconds
 - Reload time: 1.15 seconds
@@ -63,7 +63,7 @@ The game currently features two weapons with different damage, magazine capacity
 
 </details>
 
-### 2. RGP
+### 3. RGP
 
 <details>
 <summary>Weapon specifications</summary>
@@ -74,6 +74,32 @@ The game currently features two weapons with different damage, magazine capacity
 - Reload time: 1.45 seconds
 - Bullet speed: 520
 - Fires 1 pellets per shot with a spread pattern.
+
+</details>
+
+### 4. AK 47 (Kalashnikov)
+
+<details>
+<summary>Weapon specifications</summary>
+
+- Damage: 29 per bullet
+- Magazine: 30 rounds
+- Fire delay: 0.09 seconds
+- Reload time: 1.0 seconds
+- Bullet speed: 690
+
+</details>
+
+### 4. VIPER SMG
+
+<details>
+<summary>Weapon specifications</summary>
+
+- Damage: 15 per bullet
+- Magazine: 45 rounds
+- Fire delay: 0.055 seconds
+- Reload time: 1.25 seconds
+- Bullet speed: 730
 
 </details>
 
