@@ -103,6 +103,31 @@ The game currently features two weapons with different damage, magazine capacity
 
 </details>
 
+### 5. LONGSHOT SNIPER
+
+<details>
+<summary>Weapon specifications</summary>
+
+- Damage: 125 per bullet
+- Magazine: 5 rounds
+- Fire delay: 0.85 seconds
+- Reload time: 2.0 seconds
+- Bullet speed: 1120
+
+</details>
+
+### 6. TITAN MINIGUN
+<details>
+<summary>Weapon specifications</summary>
+
+- Damage: 12 per bullet
+- Magazine: 100 rounds
+- Fire delay: 0.835 seconds
+- Reload time: 3.4 seconds
+- Bullet speed: 760
+
+</details>
+
 ## 👾 Enemy System
 
 Enemies spawn from the four edges of the arena and continuously pursue the player.
