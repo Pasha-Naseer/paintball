@@ -128,6 +128,42 @@ The game currently features two weapons with different damage, magazine capacity
 
 </details>
 
+### 7. TRIDENT BURST RIFLE
+<details>
+<summary>Weapon specifications</summary>
+
+- Damage: 13 per bullet
+- Magazine: 27 rounds
+- Fire delay: 0.32 seconds
+- Reload time: 1.65 seconds
+- Bullet speed: 790
+
+</details>
+
+### 8. INFERNO FLAMETHROWER
+<details>
+<summary>Weapon specifications</summary>
+
+- Damage: 9 per bullet
+- Magazine: 90 rounds
+- Fire delay: 0.45 seconds
+- Reload time: 2.5 seconds
+- Bullet speed: 390
+
+</details>
+
+### 9. APEX RAILGUN
+<details>
+<summary>Weapon specifications</summary>
+
+- Damage: 190 per bullet
+- Magazine: 3 rounds
+- Fire delay: 1.25 seconds
+- Reload time: 2.6 seconds
+- Bullet speed: 1450
+
+</details>
+
 ## 👾 Enemy System
 
 Enemies spawn from the four edges of the arena and continuously pursue the player.
