@@ -5,6 +5,9 @@ import json
 import os
 import datetime
 import tempfile
+import hashlib
+import hmac
+import secrets
 import tkinter as tk
 from tkinter import simpledialog, messagebox
 
@@ -25,7 +28,10 @@ YELLOW = "#FED049"
 RECORDS_FILE = "paintball-records.json"
 MAX_PLAYER_NAME_LENGTH = 12
 MAX_LEADERBOARD_ENTRIES = 10
-CHECKPOINT_FILE = "paintball-checkpoint.json"
+CHECKPOINT_FILE = "paintball-checkpoint.json"  # Legacy file; account saves are used now.
+ACCOUNTS_FILE = "paintball-accounts.json"
+ACCOUNT_HASH_ROUNDS = 240_000
+MIN_PASSWORD_LENGTH = 6
 MAX_MINES = 3
 MINE_ARM_TIME = 0.9
 MINE_TRIGGER_RADIUS = 72
@@ -41,6 +47,11 @@ POWER_DAMAGE_MULT = 2.5      # player bullet / mine damage multiplier
 POWER_DAMAGE_TAKEN = 0.5     # incoming damage multiplier
 POWER_SPEED_MULT = 1.3
 POWER_MAX_MINES = 10
+
+# Shop prices follow the same order as Player.weapons.
+WEAPON_PRICES = [0, 250, 450, 700, 900, 1200, 1600, 2000, 2600, 3500]
+KILL_REWARD = 25
+BOSS_REWARD = 250
 
 
 def clamp(value, low, high):
@@ -277,6 +288,55 @@ def delete_checkpoint():
             os.remove(CHECKPOINT_FILE)
     except OSError as error:
         print(f"Could not delete checkpoint: {error}")
+
+
+# ---------------------------------------------------------------------------
+# Account storage (passwords are salted and hashed; plaintext is never stored)
+# ---------------------------------------------------------------------------
+
+def load_accounts():
+    try:
+        with open(ACCOUNTS_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+
+
+def save_accounts(accounts):
+    temp_path = ACCOUNTS_FILE + ".tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as file:
+            json.dump(accounts, file, indent=4, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path, ACCOUNTS_FILE)
+        return True
+    except (OSError, TypeError, ValueError) as error:
+        print(f"Account save failed: {error}")
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        return False
+
+
+def make_password_hash(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt),
+        ACCOUNT_HASH_ROUNDS
+    ).hex()
+    return salt, digest
+
+
+def verify_password(password, salt, expected_hash):
+    try:
+        _salt, actual_hash = make_password_hash(password, salt)
+        return hmac.compare_digest(actual_hash, expected_hash)
+    except (ValueError, TypeError):
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -609,24 +669,22 @@ class Player(Character):
             Railgun(),
         ]
         self.weapon_index = 0
+        self.owned_weapon_indices = {0}
         self.unlocked_weapon_count = 1
+        self.took_damage_this_wave = False
+        self.money = 0
         self.score = 0
         self.kills = 0
-
     def take_damage(self, amount):
+        self.took_damage_this_wave = True
         # Absolute Power halves all incoming damage.
         if self.absolute_power:
             amount *= POWER_DAMAGE_TAKEN
         super().take_damage(amount)
 
     def unlock_weapons_for_wave(self, wave):
-        """Unlock one additional weapon every ten waves."""
-        new_count = min(len(self.weapons), 1 + max(0, wave // 10))
-        if new_count <= self.unlocked_weapon_count:
-            return None
-
-        self.unlocked_weapon_count = new_count
-        return self.weapons[new_count - 1].name
+        """Weapons are now obtained from the shop, not by reaching a wave."""
+        return None
 
     def move(self, dx, dy, dt):
         length = math.hypot(dx, dy)
@@ -640,7 +698,14 @@ class Player(Character):
         self.y = clamp(self.y, 76, HEIGHT - 24)
 
     def switch_weapon(self):
-        self.weapon_index = (self.weapon_index + 1) % self.unlocked_weapon_count
+        owned = sorted(self.owned_weapon_indices)
+        if not owned:
+            return
+        try:
+            current_position = owned.index(self.weapon_index)
+        except ValueError:
+            current_position = 0
+        self.weapon_index = owned[(current_position + 1) % len(owned)]
         self.weapon = self.weapons[self.weapon_index]
 
 
@@ -1160,9 +1225,20 @@ class ArenaGame:
         self.mouse_down = False
 
         self.state = "menu"
+        self.shop_open = False
+        self.shop_selected = 1
+        self.shop_page = "home"
+        self.upgrade_levels = {}
+        self.achievements_open = False
+        self.achievement_stats = {}
+        self.unlocked_achievements = []
+        self.wave_start_health = 100
 
         # Player identity and leaderboard state.
         self.player_name = ""
+        self.account_key = None
+        self.accounts = load_accounts()
+        self.account_authenticated = False
         self.records = load_records()
         self.score_saved = False
 
@@ -1205,40 +1281,242 @@ class ArenaGame:
     # Player registration and score saving
     # -----------------------------------------------------------------------
 
-    def enter_player_name(self):
-        """Ask for a non-empty player name of at most 12 characters."""
-
+    def authenticate_account(self):
+        """Log in to an existing account or create a new one."""
+        self.accounts = load_accounts()
         while True:
-            name = simpledialog.askstring(
-                "Player Registration",
-                f"Enter your player name "
-                f"(maximum {MAX_PLAYER_NAME_LENGTH} characters):",
+            username = simpledialog.askstring(
+                "Account Login",
+                "Enter username (or Cancel to return):",
                 parent=self.root
             )
-
-            if name is None:
-                return None
-
-            name = name.strip()
-
-            if not name:
+            if username is None:
+                return False
+            username = username.strip()
+            if not username or len(username) > 20:
                 messagebox.showwarning(
-                    "Invalid Name",
-                    "Player name cannot be empty.",
+                    "Invalid username",
+                    "Username must contain 1 to 20 characters.",
                     parent=self.root
                 )
                 continue
 
-            if len(name) > MAX_PLAYER_NAME_LENGTH:
-                messagebox.showwarning(
-                    "Name Too Long",
-                    f"Your name must not exceed "
-                    f"{MAX_PLAYER_NAME_LENGTH} characters.",
+            key = username.casefold()
+            account = self.accounts.get(key)
+
+            if account is None:
+                if not messagebox.askyesno(
+                    "Create account?",
+                    f"Account '{username}' does not exist. Create it?",
+                    parent=self.root
+                ):
+                    continue
+                password = simpledialog.askstring(
+                    "Create password",
+                    f"Choose a password (at least {MIN_PASSWORD_LENGTH} characters):",
+                    show="*",
                     parent=self.root
                 )
-                continue
+                if password is None:
+                    continue
+                if len(password) < MIN_PASSWORD_LENGTH:
+                    messagebox.showwarning(
+                        "Password too short",
+                        f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
+                        parent=self.root
+                    )
+                    continue
+                confirm = simpledialog.askstring(
+                    "Confirm password", "Enter the password again:",
+                    show="*", parent=self.root
+                )
+                if confirm != password:
+                    messagebox.showerror(
+                        "Password mismatch", "The passwords do not match.",
+                        parent=self.root
+                    )
+                    continue
 
-            return name
+                salt, password_hash = make_password_hash(password)
+                self.accounts[key] = {
+                    "username": username,
+                    "salt": salt,
+                    "password_hash": password_hash,
+                    "money": 0,
+                    "owned_weapon_indices": [0],
+                    "weapon_index": 0,
+                    "upgrade_levels": {},
+                    "achievement_stats": {"kills": 0, "bosses": 0, "best_wave": 1, "total_earned": 0, "weapons_owned": 1, "maxed_weapons": 0, "perfect_waves": 0},
+                    "unlocked_achievements": [],
+                    "checkpoint": {"wave": 1, "score": 0, "kills": 0}
+                }
+                if not save_accounts(self.accounts):
+                    messagebox.showerror(
+                        "Save failed", "Could not create the account.",
+                        parent=self.root
+                    )
+                    self.accounts.pop(key, None)
+                    continue
+                account = self.accounts[key]
+            else:
+                password = simpledialog.askstring(
+                    "Account password", f"Password for {username}:",
+                    show="*", parent=self.root
+                )
+                if password is None:
+                    continue
+                if not verify_password(
+                    password, account.get("salt", ""),
+                    account.get("password_hash", "")
+                ):
+                    messagebox.showerror(
+                        "Login failed", "Incorrect password.", parent=self.root
+                    )
+                    continue
+
+            self.account_key = key
+            self.player_name = account.get("username", username)
+            self.account_authenticated = True
+            self.set_message(f"WELCOME, {self.player_name.upper()}")
+            return True
+
+    # -------------------------------------------------------------------
+    # Account achievements
+    # -------------------------------------------------------------------
+
+    ACHIEVEMENTS = [
+        ("first_blood", "FIRST BLOOD", "Defeat your first enemy", 1, "kills", 100),
+        ("hunter", "HUNTER", "Defeat 100 enemies", 100, "kills", 250),
+        ("predator", "PREDATOR", "Defeat 500 enemies", 500, "kills", 500),
+        ("annihilator", "ANNIHILATOR", "Defeat 2,000 enemies", 2000, "kills", 1000),
+        ("boss_slayer", "BOSS SLAYER", "Defeat 10 bosses", 10, "bosses", 500),
+        ("nightmare", "NIGHTMARE", "Defeat 50 bosses", 50, "bosses", 1500),
+        ("survivor", "SURVIVOR", "Reach wave 25", 25, "best_wave", 500),
+        ("veteran", "VETERAN", "Reach wave 50", 50, "best_wave", 1000),
+        ("elite", "ELITE", "Reach wave 100", 100, "best_wave", 2500),
+        ("rich", "RICH", "Earn 10,000 credits in total", 10000, "total_earned", 500),
+        ("millionaire", "MILLIONAIRE", "Earn 100,000 credits in total", 100000, "total_earned", 2000),
+        ("arsenal", "ARSENAL", "Own 5 different weapons", 5, "weapons_owned", 500),
+        ("arsenal_master", "ARSENAL MASTER", "Own every weapon", 10, "weapons_owned", 1500),
+        ("fully_loaded", "FULLY LOADED", "Max all upgrades on one weapon", 1, "maxed_weapons", 1000),
+        ("untouchable", "UNTOUCHABLE", "Complete a wave without taking damage", 1, "perfect_waves", 750),
+    ]
+
+    def load_achievement_data(self, account):
+        raw_stats = account.get("achievement_stats", {})
+        self.achievement_stats = raw_stats.copy() if isinstance(raw_stats, dict) else {}
+        defaults = {"kills": 0, "bosses": 0, "best_wave": 1, "total_earned": 0,
+                    "weapons_owned": 1, "maxed_weapons": 0, "perfect_waves": 0}
+        for key, value in defaults.items():
+            if not isinstance(self.achievement_stats.get(key), int):
+                self.achievement_stats[key] = value
+        raw_unlocked = account.get("unlocked_achievements", [])
+        self.unlocked_achievements = list(raw_unlocked) if isinstance(raw_unlocked, list) else []
+
+    def save_achievement_data(self):
+        if not self.account_authenticated or not self.account_key:
+            return
+        account = self.accounts.get(self.account_key)
+        if account is not None:
+            account["achievement_stats"] = dict(self.achievement_stats)
+            account["unlocked_achievements"] = list(self.unlocked_achievements)
+            save_accounts(self.accounts)
+
+    def check_achievements(self):
+        if not self.account_authenticated:
+            return
+        stats = self.achievement_stats
+        stats["weapons_owned"] = len(self.player.owned_weapon_indices)
+        stats["maxed_weapons"] = sum(
+            1 for levels in self.upgrade_levels.values()
+            if all(levels.get(stat, 0) >= 5 for stat in ("damage", "magazine", "reload", "fire_rate"))
+        )
+        for code, title, description, target, stat, reward in self.ACHIEVEMENTS:
+            if code not in self.unlocked_achievements and stats.get(stat, 0) >= target:
+                self.unlocked_achievements.append(code)
+                self.player.money += reward
+                self.set_message(f"ACHIEVEMENT UNLOCKED: {title}  +{reward} CR")
+                self.save_achievement_data()
+                self.persist_account_progress()
+        # Three secret achievements; their names and conditions are intentionally hidden.
+        secret_checks = [("secret_1", stats.get("kills", 0) >= 777),
+                         ("secret_2", stats.get("best_wave", 0) >= 77),
+                         ("secret_3", stats.get("total_earned", 0) >= 7777)]
+        for code, passed in secret_checks:
+            if passed and code not in self.unlocked_achievements:
+                self.unlocked_achievements.append(code)
+                self.player.money += 1200
+                self.set_message("SECRET ACHIEVEMENT UNLOCKED  +1,200 CR")
+                self.save_achievement_data()
+                self.persist_account_progress()
+
+    def draw_achievements(self):
+        c = self.canvas
+        c.create_rectangle(75, 42, WIDTH-75, HEIGHT-42, fill="#0b1424", outline=CYAN, width=2)
+        c.create_text(WIDTH/2, 70, text="ACHIEVEMENTS", fill=WHITE, font=("Segoe UI", 22, "bold"))
+        c.create_text(WIDTH/2, 98, text="ACCOUNT PROGRESS  •  REWARDS ARE CLAIMED ONCE", fill=CYAN, font=("Segoe UI", 8, "bold"))
+        unlocked = set(self.unlocked_achievements)
+        entries = self.ACHIEVEMENTS
+        for i, (code, title, desc, target, stat, reward) in enumerate(entries):
+            col, row = i % 2, i // 2
+            x, y = 110 + col*390, 135 + row*48
+            done = code in unlocked
+            value = self.achievement_stats.get(stat, 0)
+            progress = min(value, target)
+            c.create_rectangle(x, y, x+355, y+39, fill="#142238" if done else "#101b2c", outline=GOLD if done else "#30445e")
+            c.create_text(x+10, y+10, text=("✓ " if done else "○ ")+title, anchor="w", fill=GOLD if done else WHITE, font=("Segoe UI", 9, "bold"))
+            c.create_text(x+10, y+27, text=f"{desc}  ({progress:,}/{target:,})", anchor="w", fill=MUTED, font=("Segoe UI", 7))
+        secret_count = sum(code in unlocked for code in ("secret_1", "secret_2", "secret_3"))
+        c.create_text(WIDTH/2, 530, text=f"SECRET ACHIEVEMENTS  •  {secret_count}/3 DISCOVERED", fill=GOLD, font=("Segoe UI", 10, "bold"))
+        c.create_text(WIDTH/2, 560, text="H  •  CLOSE", fill=CYAN, font=("Segoe UI", 9, "bold"))
+
+    def persist_account_progress(self):
+        """Persist wallet and unlocked weapons independently of the checkpoint."""
+        if not self.account_authenticated or not self.account_key:
+            return
+        account = self.accounts.get(self.account_key)
+        if account is None:
+            return
+        account["money"] = max(0, int(self.player.money))
+        account["owned_weapon_indices"] = sorted(
+            self.player.owned_weapon_indices
+        )
+        account["weapon_index"] = self.player.weapon_index
+        account["upgrade_levels"] = {str(k): dict(v) for k, v in self.upgrade_levels.items()}
+        account["achievement_stats"] = dict(self.achievement_stats)
+        account["unlocked_achievements"] = list(self.unlocked_achievements)
+        save_accounts(self.accounts)
+
+    def save_account_checkpoint(self, next_wave):
+        """Save a personal checkpoint after each fifth completed wave."""
+        if not self.account_authenticated or not self.account_key:
+            return
+        self.persist_account_progress()
+        account = self.accounts.get(self.account_key)
+        if account is None:
+            return
+        account["checkpoint"] = {
+            "wave": next_wave,
+            "score": self.player.score,
+            "kills": self.player.kills,
+            "health": self.player.max_health,
+            "ammo": [weapon.ammo for weapon in self.player.weapons],
+        }
+        if save_accounts(self.accounts):
+            self.set_message(f"ACCOUNT CHECKPOINT SAVED — WAVE {next_wave}")
+        else:
+            self.set_message("CHECKPOINT SAVE FAILED")
+
+    def logout_account(self):
+        if self.state in ("playing", "paused"):
+            self.persist_account_progress()
+        self.account_key = None
+        self.player_name = ""
+        self.account_authenticated = False
+        self.shop_open = False
+        self.state = "menu"
+        self.set_message("LOGGED OUT")
+        self.draw()
 
     def save_score(self):
         """Save the current game's score no more than once."""
@@ -1257,28 +1535,19 @@ class ArenaGame:
         else:
             print("Your score could not be saved.")
 
-    def save_checkpoint(self):
-        player = self.player
-        data = {
-            "wave": self.level.wave,
-            "player_name": self.player_name,
-            "health": player.health,
-            "score": player.score,
-            "kills": player.kills,
-            "weapon_index": player.weapon_index,
-            "ammo": [weapon.ammo for weapon in player.weapons],
-        }
-        if save_checkpoint(data):
+    def save_checkpoint(self, mark_complete=True):
+        # Shop actions must save permanent inventory without moving the
+        # five-wave checkpoint forward.
+        self.persist_account_progress()
+        if mark_complete:
             self.level.checkpoint_spawn_number = None
-            self.set_message("CHECKPOINT SAVED!")
-            return True
-        self.set_message("CHECKPOINT SAVE FAILED!")
-        return False
+        return True
 
     def close_game(self):
         """Save an unfinished run before closing the application."""
 
         if self.state in ("playing", "paused"):
+            self.persist_account_progress()
             self.save_score()
 
         self.root.destroy()
@@ -1298,6 +1567,7 @@ class ArenaGame:
         player.max_health = POWER_MAX_HEALTH
         player.health = player.max_health
         player.speed = player.base_speed * POWER_SPEED_MULT
+        player.owned_weapon_indices = set(range(len(player.weapons)))
         player.unlocked_weapon_count = len(player.weapons)
 
         for weapon in player.weapons:
@@ -1318,53 +1588,76 @@ class ArenaGame:
     def start_game(self, _event=None):
         if self.state not in ("menu", "gameover"):
             return
-
-        checkpoint = load_checkpoint()
-        continue_game = False
-        if checkpoint:
-            continue_game = messagebox.askyesno(
-                "Checkpoint Found",
-                f"Checkpoint found at Wave {checkpoint['wave']}.\n\nDo you want to continue?",
-                parent=self.root
-            )
-
-        if continue_game:
-            self.player_name = checkpoint.get("player_name", "Player")
-        else:
-            player_name = self.enter_player_name()
-            if player_name is None:
+        if not self.account_authenticated:
+            if not self.authenticate_account():
                 return
-            self.player_name = player_name
-            delete_checkpoint()
+
+        account = self.accounts.get(self.account_key, {})
+        checkpoint = account.get("checkpoint", {"wave": 1})
+        if not isinstance(checkpoint, dict):
+            checkpoint = {"wave": 1}
+        saved_wave = checkpoint.get("wave", 1)
+        if not isinstance(saved_wave, int) or isinstance(saved_wave, bool) or saved_wave < 1:
+            saved_wave = 1
 
         self.player = Player()
-        if continue_game and checkpoint["wave"] >= ABSOLUTE_POWER_WAVE:
-            self.activate_absolute_power(silent=True)
-        if continue_game:
-            health = checkpoint.get("health", 100)
-            if not isinstance(health, (int, float)) or isinstance(health, bool):
-                health = 100
-            self.player.health = clamp(health, 1, self.player.max_health)
-            for field in ("score", "kills"):
-                value = checkpoint.get(field, 0)
-                setattr(self.player, field, value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0)
-            self.player.unlock_weapons_for_wave(checkpoint["wave"])
-            weapon_index = checkpoint.get("weapon_index", 0)
-            if not isinstance(weapon_index, int) or isinstance(weapon_index, bool):
-                weapon_index = 0
-            self.player.weapon_index = clamp(
-                weapon_index, 0, self.player.unlocked_weapon_count - 1
-            )
-            self.player.weapon = self.player.weapons[self.player.weapon_index]
-            ammo_data = checkpoint.get("ammo", [])
-            if isinstance(ammo_data, list):
-                for weapon, ammo in zip(self.player.weapons, ammo_data):
-                    if isinstance(ammo, int) and not isinstance(ammo, bool):
-                        weapon.ammo = clamp(ammo, 0, weapon.magazine_size)
-            self.level = Level(wave=checkpoint["wave"], checkpoint_done=True)
-        else:
-            self.level = Level()
+        self.load_achievement_data(account)
+        raw_upgrades = account.get("upgrade_levels", {})
+        self.upgrade_levels = {}
+        if isinstance(raw_upgrades, dict):
+            for key, levels in raw_upgrades.items():
+                try:
+                    weapon_id = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= weapon_id < len(self.player.weapons) and isinstance(levels, dict):
+                    self.upgrade_levels[weapon_id] = {
+                        stat: max(0, min(5, int(levels.get(stat, 0))))
+                        for stat in ("damage", "magazine", "reload", "fire_rate")
+                        if isinstance(levels.get(stat, 0), int)
+                    }
+        self.apply_all_weapon_upgrades()
+        self.player.money = max(0, account.get("money", 0)) if isinstance(account.get("money", 0), int) else 0
 
+        saved_owned = account.get("owned_weapon_indices", [0])
+        if isinstance(saved_owned, list):
+            self.player.owned_weapon_indices = {
+                i for i in saved_owned
+                if isinstance(i, int) and not isinstance(i, bool)
+                and 0 <= i < len(self.player.weapons)
+            } | {0}
+        self.player.unlocked_weapon_count = len(self.player.owned_weapon_indices)
+
+        weapon_index = account.get("weapon_index", 0)
+        if not isinstance(weapon_index, int) or isinstance(weapon_index, bool) or weapon_index not in self.player.owned_weapon_indices:
+            weapon_index = 0
+        self.player.weapon_index = weapon_index
+        self.player.weapon = self.player.weapons[weapon_index]
+
+        if saved_wave >= ABSOLUTE_POWER_WAVE:
+            self.activate_absolute_power(silent=True)
+
+        for field in ("score", "kills"):
+            value = checkpoint.get(field, 0)
+            setattr(
+                self.player, field,
+                value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+            )
+        health = checkpoint.get("health", self.player.max_health)
+        if isinstance(health, (int, float)) and not isinstance(health, bool):
+            self.player.health = clamp(health, 1, self.player.max_health)
+
+        ammo_data = checkpoint.get("ammo", [])
+        if isinstance(ammo_data, list):
+            for weapon, ammo in zip(self.player.weapons, ammo_data):
+                if isinstance(ammo, int) and not isinstance(ammo, bool):
+                    weapon.ammo = clamp(ammo, 0, weapon.magazine_size)
+
+        self.level = Level(wave=saved_wave, checkpoint_done=True)
+        self.achievement_stats["kills"] = max(self.achievement_stats.get("kills", 0), self.player.kills)
+        self.achievement_stats["best_wave"] = max(self.achievement_stats.get("best_wave", 1), saved_wave)
+        self.wave_start_health = self.player.health
+        self.check_achievements()
         self.enemies.clear()
         self.bullets.clear()
         self.explosions.clear()
@@ -1374,24 +1667,78 @@ class ArenaGame:
         self.mines.clear()
         self.boss_pickup_timer = 4.0
         self.score_saved = False
+        self.shop_open = False
         self.state = "playing"
         self.last_time = time.perf_counter()
+        self.persist_account_progress()
 
     def on_key_down(self, event):
         key = event.keysym.lower()
         self.keys.add(key)
 
-        if key == "r" and self.state == "playing":
+        if self.shop_open:
+            index = self.shop_selected
+            row, column = divmod(index, 2)
+
+            if key in ("escape", "b"):
+                if self.shop_page == "home":
+                    self.shop_open = False
+                else:
+                    self.shop_page = "home"
+            elif self.shop_page == "home":
+                if key in ("1", "b"):
+                    self.shop_page = "buy"
+                elif key in ("2", "u", "return", "kp_enter"):
+                    self.shop_page = "upgrade"
+            elif self.shop_page == "upgrade":
+                if key in ("left", "a"):
+                    self.cycle_upgrade_weapon(-1)
+                elif key in ("right", "d"):
+                    self.cycle_upgrade_weapon(1)
+                elif key in ("1", "2", "3", "4"):
+                    self.purchase_upgrade(("damage", "magazine", "reload", "fire_rate")[int(key)-1])
+            elif key in ("up", "w"):
+                row = max(0, row - 1)
+                self.shop_selected = row * 2 + column
+            elif key in ("down", "s"):
+                row = min(4, row + 1)
+                self.shop_selected = row * 2 + column
+            elif key in ("left", "a"):
+                self.shop_selected = row * 2
+            elif key in ("right", "d"):
+                self.shop_selected = min(row * 2 + 1, len(self.player.weapons) - 1)
+            elif key in ("return", "kp_enter"):
+                self.buy_or_equip_selected()
+            return "break"
+
+        if key == "h" and self.achievements_open:
+            self.achievements_open = False
+            self.draw()
+            return "break"
+
+        if key == "h" and self.state in ("playing", "paused", "menu", "gameover"):
+            if not self.account_authenticated:
+                self.set_message("LOG IN TO VIEW ACCOUNT ACHIEVEMENTS")
+            else:
+                self.achievements_open = True
+                self.shop_open = False
+                self.draw()
+            return "break"
+
+        if key == "b" and self.state == "playing":
+            self.shop_open = True
+            self.shop_page = "home"
+            self.shop_selected = self.player.weapon_index
+            self.mouse_down = False
+            return "break"
+        elif key == "r" and self.state == "playing":
             if self.player.weapon.reload():
                 self.set_message("RELOADING...")
-
         elif key == "q" and self.state == "playing":
             self.player.switch_weapon()
             self.set_message(self.player.weapon.name)
-
         elif key == "e" and self.state == "playing":
             self.place_mine()
-
         elif key == "p":
             self.toggle_pause()
 
@@ -1405,9 +1752,20 @@ class ArenaGame:
     def on_mouse_move(self, event):
         self.mouse_x, self.mouse_y = event.x, event.y
 
-    def on_mouse_down(self, _event):
-        self.mouse_down = True
+    def on_mouse_down(self, event):
+        if self.shop_open:
+            self.handle_shop_click(event.x, event.y)
+            return
 
+        if self.state in ("menu", "gameover") and 235 <= event.x <= 465 and 535 <= event.y <= 585:
+            if self.account_authenticated:
+                self.logout_account()
+            else:
+                if self.authenticate_account():
+                    self.draw()
+            return
+
+        self.mouse_down = True
         if self.state == "playing":
             self.shoot()
 
@@ -1415,6 +1773,10 @@ class ArenaGame:
         self.mouse_down = False
 
     def toggle_pause(self):
+        if self.achievements_open:
+            self.achievements_open = False
+            self.draw()
+            return
         if self.state == "playing":
             self.state = "paused"
 
@@ -1425,6 +1787,337 @@ class ArenaGame:
     def set_message(self, message):
         self.message = message
         self.message_until = time.time() + 1.25
+
+    def buy_or_equip_selected(self):
+        player = self.player
+        index = max(0, min(self.shop_selected, len(player.weapons) - 1))
+        self.shop_selected = index
+        weapon = player.weapons[index]
+
+        if index in player.owned_weapon_indices:
+            player.weapon_index = index
+            player.weapon = weapon
+            self.save_checkpoint(mark_complete=False)
+            self.shop_open = False
+            self.set_message(f"EQUIPPED: {weapon.name}")
+            return
+
+        price = WEAPON_PRICES[index]
+        if player.money < price:
+            self.set_message(f"NOT ENOUGH CREDITS - NEED {price - player.money} MORE")
+            return
+
+        player.money -= price
+        player.owned_weapon_indices.add(index)
+        player.unlocked_weapon_count = len(player.owned_weapon_indices)
+        player.weapon_index = index
+        player.weapon = weapon
+        self.shop_open = False
+        self.save_checkpoint(mark_complete=False)
+        self.achievement_stats["weapons_owned"] = len(player.owned_weapon_indices)
+        self.check_achievements()
+        self.persist_account_progress()
+        self.set_message(f"PURCHASED: {weapon.name}")
+
+    def apply_all_weapon_upgrades(self):
+        """Apply saved upgrade levels to each weapon after creating the player."""
+        if not hasattr(self, "player"):
+            return
+        for index, weapon in enumerate(self.player.weapons):
+            levels = self.upgrade_levels.get(index, {})
+            weapon.damage = round(weapon.damage * (1 + 0.12 * levels.get("damage", 0)), 2)
+            weapon.magazine_size = max(1, int(round(weapon.magazine_size * (1 + 0.15 * levels.get("magazine", 0)))))
+            weapon.ammo = min(weapon.ammo, weapon.magazine_size)
+            weapon.reload_time = max(0.25, weapon.reload_time * (0.90 ** levels.get("reload", 0)))
+            weapon.fire_delay = max(0.04, weapon.fire_delay * (0.92 ** levels.get("fire_rate", 0)))
+
+    def cycle_upgrade_weapon(self, direction):
+        owned = sorted(self.player.owned_weapon_indices)
+        if not owned:
+            return
+        current = self.player.weapon_index if self.shop_selected not in owned else self.shop_selected
+        try:
+            pos = owned.index(current)
+        except ValueError:
+            pos = 0
+        self.shop_selected = owned[(pos + direction) % len(owned)]
+
+    def purchase_upgrade(self, stat):
+        index = self.shop_selected
+        if index not in self.player.owned_weapon_indices:
+            self.set_message("BUY THIS WEAPON FIRST")
+            return
+        levels = self.upgrade_levels.setdefault(index, {})
+        level = levels.get(stat, 0)
+        if level >= 5:
+            self.set_message("UPGRADE MAX LEVEL")
+            return
+        base_cost = {"damage": 220, "magazine": 180, "reload": 200, "fire_rate": 260}[stat]
+        cost = base_cost * (level + 1)
+        if self.player.money < cost:
+            self.set_message(f"NOT ENOUGH CREDITS — NEED {cost - self.player.money} MORE")
+            return
+        self.player.money -= cost
+        levels[stat] = level + 1
+        # Rebuild weapon objects to avoid applying multipliers repeatedly.
+        selected = self.player.weapon_index
+        fresh = Player()
+        for i, old in enumerate(self.player.weapons):
+            fresh.weapons[i].ammo = min(old.ammo, fresh.weapons[i].magazine_size)
+        self.player.weapons = fresh.weapons
+        self.apply_all_weapon_upgrades()
+        self.player.weapon_index = selected
+        self.player.weapon = self.player.weapons[selected]
+        self.check_achievements()
+        self.persist_account_progress()
+        self.set_message(f"{stat.upper()} UPGRADED TO LEVEL {level + 1}")
+
+    def handle_shop_click(self, x, y):
+        # Header close button.
+        if 862 <= x <= 890 and 38 <= y <= 66:
+            if self.shop_page == "home":
+                self.shop_open = False
+            else:
+                self.shop_page = "home"
+            return
+
+        if self.shop_page == "home":
+            if 105 <= x <= 475 and 210 <= y <= 430:
+                self.shop_page = "buy"
+            elif 485 <= x <= 855 and 210 <= y <= 430:
+                self.shop_page = "upgrade"
+                self.shop_selected = self.player.weapon_index
+            return
+
+        if self.shop_page == "upgrade":
+            if 130 <= x <= 770 and 205 <= y <= 475:
+                row = int((y - 205) // 68)
+                stats = ("damage", "magazine", "reload", "fire_rate")
+                if 0 <= row < 4:
+                    self.purchase_upgrade(stats[row])
+            elif 350 <= x <= 550 and 500 <= y <= 550:
+                self.cycle_upgrade_weapon(1)
+            return
+
+        # The buy page uses a two-column grid: five rows, two weapons per row.
+        if 80 <= x <= 880 and 135 <= y <= 555:
+            column = 0 if x < 480 else 1
+            row = int((y - 135) // 84)
+            if 0 <= row < 5:
+                index = row * 2 + column
+                if index < len(self.player.weapons):
+                    self.shop_selected = index
+                    # The action button occupies the right side of each card.
+                    card_x = 90 if column == 0 else 490
+                    if x >= card_x + 265:
+                        self.buy_or_equip_selected()
+                    return
+
+        if 390 <= x <= 570 and 570 <= y <= 615:
+            self.shop_open = False
+
+    def draw_shop(self):
+        c = self.canvas
+        player = self.player
+
+        if self.shop_page == "home":
+            c.create_rectangle(0, 0, WIDTH, HEIGHT, fill="#050914", stipple="gray50", outline="")
+            c.create_rectangle(55, 28, 905, 612, fill="#0d1729", outline="#31516c", width=2)
+            c.create_rectangle(55, 28, 905, 112, fill="#14243a", outline="")
+            c.create_text(82, 53, text="BLACK HOLE  /  ARMORY", fill=CYAN, anchor="w", font=("Segoe UI", 10, "bold"))
+            c.create_text(82, 83, text="WEAPON CENTER", fill=WHITE, anchor="w", font=("Segoe UI", 22, "bold"))
+            c.create_text(875, 56, text="YOUR CREDITS", fill=MUTED, anchor="e", font=("Segoe UI", 8, "bold"))
+            c.create_text(875, 83, text=f"{player.money:,} CR", fill=GOLD, anchor="e", font=("Segoe UI", 19, "bold"))
+            c.create_rectangle(862, 38, 890, 66, fill="#26364d", outline="#66809e")
+            c.create_text(876, 52, text="X", fill=WHITE, font=("Segoe UI", 11, "bold"))
+            c.create_rectangle(105, 210, 475, 430, fill="#142b40", outline=CYAN, width=2)
+            c.create_text(290, 280, text="BUY WEAPONS", fill=CYAN, font=("Segoe UI", 23, "bold"))
+            c.create_text(290, 330, text="Purchase new weapons", fill=WHITE, font=("Segoe UI", 11))
+            c.create_text(290, 375, text="10 WEAPONS  |  PERMANENT OWNERSHIP", fill=MUTED, font=("Segoe UI", 8, "bold"))
+            c.create_rectangle(485, 210, 855, 430, fill="#19372f", outline=GREEN, width=2)
+            c.create_text(670, 280, text="UPGRADE WEAPONS", fill=GREEN, font=("Segoe UI", 21, "bold"))
+            c.create_text(670, 330, text="Improve your owned weapons", fill=WHITE, font=("Segoe UI", 11))
+            c.create_text(670, 375, text="DAMAGE  |  MAGAZINE  |  RELOAD  |  FIRE RATE", fill=MUTED, font=("Segoe UI", 8, "bold"))
+            c.create_text(WIDTH/2, 510, text="CLICK A SECTION   |   B / ESC: CLOSE", fill=MUTED, font=("Segoe UI", 9, "bold"))
+            return
+
+        if self.shop_page == "upgrade":
+            c.create_rectangle(0, 0, WIDTH, HEIGHT, fill="#050914", stipple="gray50", outline="")
+            c.create_rectangle(55, 28, 905, 612, fill="#0d1729", outline="#31516c", width=2)
+            c.create_rectangle(55, 28, 905, 112, fill="#14243a", outline="")
+            c.create_text(82, 53, text="BLACK HOLE  /  ARMORY", fill=CYAN, anchor="w", font=("Segoe UI", 10, "bold"))
+            c.create_text(82, 83, text="WEAPON UPGRADES", fill=WHITE, anchor="w", font=("Segoe UI", 22, "bold"))
+            c.create_text(875, 56, text="YOUR CREDITS", fill=MUTED, anchor="e", font=("Segoe UI", 8, "bold"))
+            c.create_text(875, 83, text=f"{player.money:,} CR", fill=GOLD, anchor="e", font=("Segoe UI", 19, "bold"))
+            c.create_rectangle(862, 38, 890, 66, fill="#26364d", outline="#66809e")
+            c.create_text(876, 52, text="X", fill=WHITE, font=("Segoe UI", 11, "bold"))
+            weapon = player.weapons[self.shop_selected]
+            c.create_text(WIDTH/2, 145, text=f"{weapon.name}  |  LEFT / RIGHT TO CHANGE WEAPON", fill=CYAN, font=("Segoe UI", 12, "bold"))
+            labels = [("damage", "DAMAGE", "Increase damage by 12%"), ("magazine", "MAGAZINE", "Increase magazine capacity by 15%"), ("reload", "RELOAD SPEED", "Reload 10% faster"), ("fire_rate", "FIRE RATE", "Shoot 8% faster")]
+            for i, (stat, title, desc) in enumerate(labels):
+                y = 190 + i*68
+                level = self.upgrade_levels.get(self.shop_selected, {}).get(stat, 0)
+                base_cost = {"damage":220, "magazine":180, "reload":200, "fire_rate":260}[stat]
+                cost = base_cost * (level+1)
+                maxed = level >= 5
+                c.create_rectangle(110, y, 850, y+54, fill="#142b32" if not maxed else "#202b36", outline="#356b68")
+                c.create_text(130, y+17, text=title, fill=GREEN, anchor="w", font=("Segoe UI", 11, "bold"))
+                c.create_text(130, y+38, text=desc, fill=MUTED, anchor="w", font=("Segoe UI", 8))
+                c.create_text(570, y+27, text=f"LEVEL {level}/5", fill=WHITE, font=("Segoe UI", 10, "bold"))
+                button_text = "MAX LEVEL" if maxed else f"UPGRADE  {cost:,} CR"
+                button_color = MUTED if maxed else (GOLD if player.money >= cost else PINK)
+                c.create_rectangle(680, y+9, 830, y+45, fill="#273b3c", outline=button_color)
+                c.create_text(755, y+27, text=button_text, fill=button_color, font=("Segoe UI", 8, "bold"))
+            c.create_text(WIDTH/2, 500, text=f"EQUIPPED: {player.weapons[player.weapon_index].name}    |    SELECTED: {weapon.name}", fill=WHITE, font=("Segoe UI", 9, "bold"))
+            c.create_text(WIDTH/2, 525, text="CLICK AN UPGRADE  |  LEFT / RIGHT: CHANGE WEAPON", fill=MUTED, font=("Segoe UI", 8, "bold"))
+            c.create_text(WIDTH/2, 565, text="ESC / B: BACK TO ARMORY", fill=MUTED, font=("Segoe UI", 8, "bold"))
+            return
+
+        # Dim the arena and draw a clean, centered armory panel.
+        c.create_rectangle(
+            0, 0, WIDTH, HEIGHT,
+            fill="#050914", stipple="gray50", outline=""
+        )
+        c.create_rectangle(
+            55, 28, 905, 612,
+            fill="#0d1729", outline="#31516c", width=2
+        )
+        c.create_rectangle(
+            55, 28, 905, 112,
+            fill="#14243a", outline=""
+        )
+
+        c.create_text(
+            82, 53, text="BLACK HOLE  /  ARMORY",
+            fill=CYAN, anchor="w", font=("Segoe UI", 10, "bold")
+        )
+        c.create_text(
+            82, 83, text="WEAPON STORE",
+            fill=WHITE, anchor="w", font=("Segoe UI", 22, "bold")
+        )
+
+        c.create_text(
+            875, 56, text="YOUR CREDITS",
+            fill=MUTED, anchor="e", font=("Segoe UI", 8, "bold")
+        )
+        c.create_text(
+            875, 83, text=f"{player.money:,} CR",
+            fill=GOLD, anchor="e", font=("Segoe UI", 19, "bold")
+        )
+
+        # Visible close control (also available through Esc / B).
+        c.create_rectangle(
+            862, 38, 890, 66,
+            fill="#26364d", outline="#66809e", width=1
+        )
+        c.create_text(
+            876, 52, text="X",
+            fill=WHITE, font=("Segoe UI", 11, "bold")
+        )
+
+        c.create_text(
+            82, 126, text="SELECT A WEAPON",
+            fill=MUTED, anchor="w", font=("Segoe UI", 8, "bold")
+        )
+
+        for index, weapon in enumerate(player.weapons):
+            column = index % 2
+            row = index // 2
+            x = 80 + column * 410
+            y = 140 + row * 84
+            x2 = x + 390
+            y2 = y + 74
+
+            owned = index in player.owned_weapon_indices
+            selected = index == self.shop_selected
+            equipped = index == player.weapon_index
+            price = WEAPON_PRICES[index]
+
+            if selected:
+                card_fill, card_outline = "#1a3850", CYAN
+            elif owned:
+                card_fill, card_outline = "#142b32", "#356b68"
+            else:
+                card_fill, card_outline = "#131f33", "#2b3c55"
+
+            c.create_rectangle(
+                x, y, x2, y2,
+                fill=card_fill, outline=card_outline,
+                width=2 if selected else 1
+            )
+
+            # Weapon title and concise stats.
+            c.create_text(
+                x + 14, y + 17,
+                text=f"{index + 1:02}  {weapon.name}",
+                fill=weapon.bullet_color, anchor="w",
+                font=("Segoe UI", 11, "bold")
+            )
+            fire_rate = (
+                f"{60 / weapon.fire_delay:.0f} RPM"
+                if getattr(weapon, "fire_delay", 0) > 0 else "— RPM"
+            )
+            c.create_text(
+                x + 14, y + 47,
+                text=f"DAMAGE  {weapon.damage}     MAG  {weapon.magazine_size}     {fire_rate}",
+                fill=MUTED, anchor="w", font=("Segoe UI", 8, "bold")
+            )
+
+            # Clear ownership and action status.
+            if equipped:
+                action_text, action_color = "EQUIPPED", GREEN
+                button_fill = "#24463d"
+            elif owned:
+                action_text, action_color = "EQUIP", CYAN
+                button_fill = "#1c3d4b"
+            else:
+                action_text = f"BUY  {price:,} CR"
+                can_afford = player.money >= price
+                action_color = GOLD if can_afford else PINK
+                button_fill = "#493b25" if can_afford else "#3b2632"
+
+            c.create_rectangle(
+                x + 270, y + 19, x + 376, y + 55,
+                fill=button_fill,
+                outline=action_color, width=1
+            )
+            c.create_text(
+                x + 323, y + 37,
+                text=action_text, fill=action_color,
+                font=("Segoe UI", 8, "bold")
+            )
+
+        # Selected weapon summary and controls.
+        selected_weapon = player.weapons[self.shop_selected]
+        if self.shop_selected in player.owned_weapon_indices:
+            hint = (
+                f"{selected_weapon.name} IS CURRENTLY EQUIPPED"
+                if self.shop_selected == player.weapon_index
+                else f"PRESS ENTER OR CLICK EQUIP TO USE {selected_weapon.name}"
+            )
+        else:
+            price = WEAPON_PRICES[self.shop_selected]
+            missing = max(0, price - player.money)
+            hint = (
+                f"READY TO PURCHASE: {selected_weapon.name}"
+                if missing == 0
+                else f"YOU NEED {missing:,} MORE CREDITS FOR {selected_weapon.name}"
+            )
+
+        c.create_text(
+            WIDTH / 2, 572, text=hint,
+            fill=WHITE, font=("Segoe UI", 8, "bold")
+        )
+        c.create_text(
+            WIDTH / 2, 588,
+            text="EARN 25 CR PER ENEMY  |  250 CR PER BOSS",
+            fill=GOLD, font=("Segoe UI", 8, "bold")
+        )
+        c.create_text(
+            WIDTH / 2, 603,
+            text="W / S OR ARROWS: MOVE     A / D: COLUMN     ENTER: BUY / EQUIP     ESC: CLOSE",
+            fill=MUTED, font=("Segoe UI", 7, "bold")
+        )
 
     def place_mine(self):
         if self.level.wave < MINE_UNLOCK_WAVE:
@@ -1577,7 +2270,7 @@ class ArenaGame:
     # -----------------------------------------------------------------------
 
     def update(self, dt):
-        if self.state != "playing":
+        if self.state != "playing" or self.shop_open:
             return
 
         player = self.player
@@ -1701,6 +2394,14 @@ class ArenaGame:
                             enemy._kill_awarded = True
                             player.score += 100
                             player.kills += 1
+                            reward = BOSS_REWARD if getattr(enemy, "is_boss", False) else KILL_REWARD
+                            player.money += reward
+                            self.achievement_stats["kills"] = self.achievement_stats.get("kills", 0) + 1
+                            self.achievement_stats["total_earned"] = self.achievement_stats.get("total_earned", 0) + reward
+                            if getattr(enemy, "is_boss", False):
+                                self.achievement_stats["bosses"] = self.achievement_stats.get("bosses", 0) + 1
+                            self.check_achievements()
+                            self.persist_account_progress()
                             self.add_burst(enemy.x, enemy.y, PINK, 13)
 
                             if getattr(enemy, "is_boss", False):
@@ -1747,6 +2448,14 @@ class ArenaGame:
                 enemy._kill_awarded = True
                 player.score += 100
                 player.kills += 1
+                reward = BOSS_REWARD if getattr(enemy, "is_boss", False) else KILL_REWARD
+                player.money += reward
+                self.achievement_stats["kills"] = self.achievement_stats.get("kills", 0) + 1
+                self.achievement_stats["total_earned"] = self.achievement_stats.get("total_earned", 0) + reward
+                if getattr(enemy, "is_boss", False):
+                    self.achievement_stats["bosses"] = self.achievement_stats.get("bosses", 0) + 1
+                self.check_achievements()
+                self.persist_account_progress()
                 self.add_burst(enemy.x, enemy.y, PINK, 13)
                 if getattr(enemy, "is_boss", False):
                     self.enemy_bullets.clear()
@@ -1862,6 +2571,7 @@ class ArenaGame:
         # Game over: save the score once.
         if player.health <= 0:
             self.state = "gameover"
+            self.persist_account_progress()
             self.save_score()
 
         # Start the next wave after all enemies and pickups are cleared.
@@ -1871,15 +2581,17 @@ class ArenaGame:
                 and not self.pickups
                 and self.level.spawned > 0
         ):
+            if not self.player.took_damage_this_wave:
+                self.achievement_stats["perfect_waves"] = self.achievement_stats.get("perfect_waves", 0) + 1
+            self.achievement_stats["best_wave"] = max(self.achievement_stats.get("best_wave", 1), self.level.wave + 1)
+            self.check_achievements()
+            self.save_achievement_data()
+            if self.level.wave % 5 == 0:
+                self.save_account_checkpoint(self.level.wave + 1)
             self.level.begin_next_wave()
-            unlocked_name = player.unlock_weapons_for_wave(self.level.wave)
-            if unlocked_name and self.level.wave == MINE_UNLOCK_WAVE:
-                self.set_message(
-                    f"NEW WEAPON: {unlocked_name}  |  MINES UNLOCKED (E)"
-                )
-            elif unlocked_name:
-                self.set_message(f"NEW WEAPON UNLOCKED: {unlocked_name}")
-            elif self.level.wave == MINE_UNLOCK_WAVE:
+            self.wave_start_health = self.player.health
+            self.player.took_damage_this_wave = False
+            if self.level.wave == MINE_UNLOCK_WAVE:
                 self.set_message("MINES UNLOCKED! PRESS E TO DEPLOY")
 
             # Wave 100 conquered: grant absolute power for all later waves.
@@ -2008,6 +2720,9 @@ class ArenaGame:
                 anchor="w",
                 font=("Segoe UI", 8, "bold")
             )
+
+        c.create_text(735, 18, text=f"CREDITS  {self.player.money:,}",
+                      fill=GOLD, anchor="w", font=("Segoe UI", 9, "bold"))
 
         weapon = self.player.weapon
 
@@ -2513,10 +3228,26 @@ class ArenaGame:
             )
 
             c.create_text(
-                350, 500,
+                350, 490,
                 text="PRESS ENTER TO DEPLOY",
                 fill=GOLD,
                 font=("Segoe UI", 14, "bold")
+            )
+
+            account_label = (
+                f"LOG OUT  •  {self.player_name}"
+                if self.account_authenticated
+                else "LOGIN  /  CREATE ACCOUNT"
+            )
+            c.create_rectangle(
+                235, 535, 465, 580,
+                fill="#17243a", outline=CYAN, width=2
+            )
+            c.create_text(
+                350, 557,
+                text=account_label,
+                fill=WHITE,
+                font=("Segoe UI", 10, "bold")
             )
 
             self.records = load_records()
@@ -2576,9 +3307,25 @@ class ArenaGame:
 
             c.create_text(
                 350, 430,
-                text="PRESS ENTER TO TRY AGAIN",
+                text="PRESS ENTER TO CONTINUE FROM CHECKPOINT",
                 fill=GOLD,
-                font=("Segoe UI", 12, "bold")
+                font=("Segoe UI", 10, "bold")
+            )
+
+            account_label = (
+                f"LOG OUT  •  {self.player_name}"
+                if self.account_authenticated
+                else "LOGIN  /  CREATE ACCOUNT"
+            )
+            c.create_rectangle(
+                235, 535, 465, 580,
+                fill="#17243a", outline=CYAN, width=2
+            )
+            c.create_text(
+                350, 557,
+                text=account_label,
+                fill=WHITE,
+                font=("Segoe UI", 10, "bold")
             )
 
             self.records = load_records()
@@ -2618,6 +3365,11 @@ class ArenaGame:
                 x, y + 4, x, y + 13,
                 fill=CYAN
             )
+
+        if self.shop_open:
+            self.draw_shop()
+        if self.achievements_open:
+            self.draw_achievements()
 
     # -----------------------------------------------------------------------
     # Main loop
