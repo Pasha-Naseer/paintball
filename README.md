@@ -19,18 +19,20 @@ Survive increasingly difficult waves of enemies, manage your ammunition, collect
 
 ## 🕹️ Controls
 
-| Key / Input | Action |
-|---|---|
-| W / A / S / D | Move |
-| Arrow Keys | Move |
-| Mouse Movement | Aim |
-| Left Mouse Button | Shoot |
-| Space | Shoot |
-| Q | Switch Weapon |
-| R | Reload |
-| P | Pause / Resume |
-| Esc | Pause / Resume |
-| Enter | Start / Restart |
+| Key / Input       | Action                      |
+|-------------------|-----------------------------|
+| W / A / S / D     | Move                        |
+| Arrow Keys        | Move                        |
+| Mouse Movement    | Aim                         |
+| Left Mouse Button | Shoot                       |
+| Space             | Shoot                       |
+| Q                 | Switch Weapon               |
+| R                 | Reload                      |
+| P                 | Pause / Resume              |
+| Esc               | Pause / Resume              |
+| Enter             | Start / Restart             |
+| B                 | Buy Weapon / Upgrade Weapon |
+| H                 | Achievements                |
  
 ## 🔫 Weapons
 
