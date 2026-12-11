@@ -34,3 +34,7 @@ src/staticfiles/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# JSON
+.paintball-records.json
+.paintball-accounts.json

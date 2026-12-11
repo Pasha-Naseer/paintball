@@ -36,7 +36,8 @@ Survive increasingly difficult waves of enemies, manage your ammunition, collect
  
 ## 🔫 Weapons
 
-The game currently features two weapons with different damage, magazine capacity, firing rates, and reload times.
+The game currently features ten weapons with different damage, magazine capacity, firing rates, and reload times.
+You can buy or upgrade weapons in shop
 
 ### 1. Pulse Rifle
 
