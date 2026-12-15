@@ -28,8 +28,10 @@ YELLOW = "#FED049"
 RECORDS_FILE = "paintball-records.json"
 MAX_PLAYER_NAME_LENGTH = 12
 MAX_LEADERBOARD_ENTRIES = 10
+CHECKPOINT_FILE = "paintball-checkpoint.json"
 CHECKPOINT_FILE = "paintball-checkpoint.json"  # Legacy file; account saves are used now.
 ACCOUNTS_FILE = "paintball-accounts.json"
+SESSION_FILE = "paintball-session.json"
 ACCOUNT_HASH_ROUNDS = 240_000
 MIN_PASSWORD_LENGTH = 6
 MAX_MINES = 3
@@ -319,6 +321,45 @@ def save_accounts(accounts):
                 os.remove(temp_path)
         except OSError:
             pass
+        return False
+
+
+def load_login_session():
+    try:
+        with open(SESSION_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        account_key = data.get("account_key") if isinstance(data, dict) else None
+        return account_key if isinstance(account_key, str) else None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def save_login_session(account_key):
+    temp_path = SESSION_FILE + ".tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as file:
+            json.dump({"account_key": account_key}, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path, SESSION_FILE)
+        return True
+    except (OSError, TypeError, ValueError) as error:
+        print(f"Could not save login session: {error}")
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        return False
+
+
+def clear_login_session():
+    try:
+        if os.path.exists(SESSION_FILE):
+            os.remove(SESSION_FILE)
+        return True
+    except OSError as error:
+        print(f"Could not clear login session: {error}")
         return False
 
 
@@ -675,6 +716,7 @@ class Player(Character):
         self.money = 0
         self.score = 0
         self.kills = 0
+
     def take_damage(self, amount):
         self.took_damage_this_wave = True
         # Absolute Power halves all incoming damage.
@@ -683,6 +725,13 @@ class Player(Character):
         super().take_damage(amount)
 
     def unlock_weapons_for_wave(self, wave):
+        """Unlock one additional weapon every ten waves."""
+        new_count = min(len(self.weapons), 1 + max(0, wave // 10))
+        if new_count <= self.unlocked_weapon_count:
+            return None
+
+        self.unlocked_weapon_count = new_count
+        return self.weapons[new_count - 1].name
         """Weapons are now obtained from the shop, not by reaching a wave."""
         return None
 
@@ -704,7 +753,7 @@ class Player(Character):
         try:
             current_position = owned.index(self.weapon_index)
         except ValueError:
-            current_position = 0
+            current_position = -1
         self.weapon_index = owned[(current_position + 1) % len(owned)]
         self.weapon = self.weapons[self.weapon_index]
 
@@ -1225,6 +1274,7 @@ class ArenaGame:
         self.mouse_down = False
 
         self.state = "menu"
+        self.selected_mode = "classic"  # classic mode remains the default
         self.shop_open = False
         self.shop_selected = 1
         self.shop_page = "home"
@@ -1244,6 +1294,7 @@ class ArenaGame:
 
         self.player = Player()
         self.level = Level()
+        self.restore_login_session()
 
         self.enemies = []
         self.bullets = []
@@ -1281,64 +1332,155 @@ class ArenaGame:
     # Player registration and score saving
     # -----------------------------------------------------------------------
 
-    def authenticate_account(self):
-        """Log in to an existing account or create a new one."""
-        self.accounts = load_accounts()
+    def enter_player_name(self):
+        """Ask for a display name."""
         while True:
-            username = simpledialog.askstring(
-                "Account Login",
-                "Enter username (or Cancel to return):",
-                parent=self.root
+            name = simpledialog.askstring(
+                "Player Registration",
+                f"Enter your player name (maximum {MAX_PLAYER_NAME_LENGTH} characters):",
+                parent=self.root,
             )
-            if username is None:
-                return False
-            username = username.strip()
+            if name is None:
+                return None
+            name = name.strip()
+            if name and len(name) <= MAX_PLAYER_NAME_LENGTH:
+                return name
+            messagebox.showwarning(
+                "Invalid Name",
+                f"Name must contain 1 to {MAX_PLAYER_NAME_LENGTH} characters.",
+                parent=self.root,
+            )
+
+    def authenticate_account(self):
+        """Show the shared login/create form and optionally remember the session."""
+        self.accounts = load_accounts()
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Player Account")
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        width, height = 430, 525
+        x = self.root.winfo_rootx() + (WIDTH - width) // 2
+        y = self.root.winfo_rooty() + (HEIGHT - height) // 2
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+
+        card = tk.Frame(dialog, bg="#101a2d", highlightbackground=CYAN, highlightthickness=1)
+        card.pack(fill="both", expand=True, padx=18, pady=18)
+
+        tk.Label(
+            card, text="PAINTBALL", bg="#101a2d", fg=CYAN,
+            font=("Segoe UI", 11, "bold")
+        ).pack(pady=(26, 4))
+        heading = tk.Label(
+            card, text="", bg="#101a2d", fg=WHITE,
+            font=("Segoe UI", 23, "bold")
+        )
+        heading.pack()
+        subtitle = tk.Label(
+            card, text="", bg="#101a2d", fg=MUTED,
+            font=("Segoe UI", 9)
+        )
+        subtitle.pack(pady=(5, 20))
+
+        form = tk.Frame(card, bg="#101a2d")
+        form.pack(fill="x", padx=44)
+        username_var = tk.StringVar()
+        password_var = tk.StringVar()
+        confirm_var = tk.StringVar()
+        remember_var = tk.BooleanVar(dialog, value=True)
+        error_var = tk.StringVar()
+        session_warning = [False]
+
+        def add_field(label_text, variable, show=None):
+            tk.Label(
+                form, text=label_text, bg="#101a2d", fg=WHITE,
+                font=("Segoe UI", 9, "bold"), anchor="w"
+            ).pack(fill="x", pady=(8, 5))
+            entry = tk.Entry(
+                form, textvariable=variable, show=show,
+                bg="#0b1020", fg=WHITE, insertbackground=CYAN,
+                relief="flat", highlightthickness=1,
+                highlightbackground="#34445f", highlightcolor=CYAN,
+                font=("Segoe UI", 11)
+            )
+            entry.pack(fill="x", ipady=8)
+            return entry
+
+        username_entry = add_field("USERNAME", username_var)
+        password_entry = add_field("PASSWORD", password_var, show="*")
+        confirm_label = tk.Label(
+            form, text="CONFIRM PASSWORD", bg="#101a2d", fg=WHITE,
+            font=("Segoe UI", 9, "bold"), anchor="w"
+        )
+        confirm_entry = tk.Entry(
+            form, textvariable=confirm_var, show="*",
+            bg="#0b1020", fg=WHITE, insertbackground=CYAN,
+            relief="flat", highlightthickness=1,
+            highlightbackground="#34445f", highlightcolor=CYAN,
+            font=("Segoe UI", 11)
+        )
+        error_label = tk.Label(
+            card, textvariable=error_var, bg="#101a2d", fg=PINK,
+            font=("Segoe UI", 9), wraplength=330
+        )
+        error_label.pack(pady=(10, 0))
+
+        def show_mode(mode):
+            is_signup = mode == "signup"
+            heading.config(text="CREATE ACCOUNT" if is_signup else "WELCOME BACK")
+            subtitle.config(
+                text="Create an account to save your progress."
+                if is_signup else "Sign in to continue your progress."
+            )
+            if is_signup:
+                confirm_label.pack(fill="x", pady=(8, 5), before=remember)
+                confirm_entry.pack(fill="x", ipady=8, before=remember)
+            else:
+                confirm_label.pack_forget()
+                confirm_entry.pack_forget()
+            submit_button.config(text="CREATE ACCOUNT" if is_signup else "SIGN IN")
+            switch_button.config(
+                text="Already have an account?  Sign in"
+                if is_signup else "New here?  Create an account"
+            )
+            dialog.mode = mode
+            error_var.set("")
+            dialog.geometry(f"{width}x{height}+{x}+{y}")
+
+        remember = tk.Checkbutton(
+            form, text="Stay signed in on this device",
+            variable=remember_var, bg="#101a2d", fg=MUTED,
+            activebackground="#101a2d", activeforeground=WHITE,
+            selectcolor="#0b1020", font=("Segoe UI", 9)
+        )
+        remember.pack(anchor="w", pady=(14, 8))
+
+        def submit(_event=None):
+            username = username_var.get().strip()
+            password = password_var.get()
             if not username or len(username) > 20:
-                messagebox.showwarning(
-                    "Invalid username",
-                    "Username must contain 1 to 20 characters.",
-                    parent=self.root
-                )
-                continue
+                error_var.set("Username must contain 1 to 20 characters.")
+                username_entry.focus_set()
+                return "break"
+            if len(password) < MIN_PASSWORD_LENGTH:
+                error_var.set(f"Password must be at least {MIN_PASSWORD_LENGTH} characters.")
+                password_entry.focus_set()
+                return "break"
 
             key = username.casefold()
             account = self.accounts.get(key)
-
-            if account is None:
-                if not messagebox.askyesno(
-                    "Create account?",
-                    f"Account '{username}' does not exist. Create it?",
-                    parent=self.root
-                ):
-                    continue
-                password = simpledialog.askstring(
-                    "Create password",
-                    f"Choose a password (at least {MIN_PASSWORD_LENGTH} characters):",
-                    show="*",
-                    parent=self.root
-                )
-                if password is None:
-                    continue
-                if len(password) < MIN_PASSWORD_LENGTH:
-                    messagebox.showwarning(
-                        "Password too short",
-                        f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
-                        parent=self.root
-                    )
-                    continue
-                confirm = simpledialog.askstring(
-                    "Confirm password", "Enter the password again:",
-                    show="*", parent=self.root
-                )
-                if confirm != password:
-                    messagebox.showerror(
-                        "Password mismatch", "The passwords do not match.",
-                        parent=self.root
-                    )
-                    continue
-
+            if dialog.mode == "signup":
+                if account is not None:
+                    error_var.set("That username already exists. Sign in instead.")
+                    return "break"
+                if confirm_var.get() != password:
+                    error_var.set("The passwords do not match.")
+                    confirm_entry.focus_set()
+                    return "break"
                 salt, password_hash = make_password_hash(password)
-                self.accounts[key] = {
+                account = {
                     "username": username,
                     "salt": salt,
                     "password_hash": password_hash,
@@ -1346,39 +1488,92 @@ class ArenaGame:
                     "owned_weapon_indices": [0],
                     "weapon_index": 0,
                     "upgrade_levels": {},
-                    "achievement_stats": {"kills": 0, "bosses": 0, "best_wave": 1, "total_earned": 0, "weapons_owned": 1, "maxed_weapons": 0, "perfect_waves": 0},
+                    "achievement_stats": {
+                        "kills": 0, "bosses": 0, "best_wave": 1,
+                        "total_earned": 0, "weapons_owned": 1,
+                        "maxed_weapons": 0, "perfect_waves": 0,
+                    },
                     "unlocked_achievements": [],
-                    "checkpoint": {"wave": 1, "score": 0, "kills": 0}
+                    "checkpoint": {"wave": 1, "score": 0, "kills": 0, "health": 100, "ammo": []},
                 }
+                self.accounts[key] = account
                 if not save_accounts(self.accounts):
-                    messagebox.showerror(
-                        "Save failed", "Could not create the account.",
-                        parent=self.root
-                    )
                     self.accounts.pop(key, None)
-                    continue
-                account = self.accounts[key]
-            else:
-                password = simpledialog.askstring(
-                    "Account password", f"Password for {username}:",
-                    show="*", parent=self.root
-                )
-                if password is None:
-                    continue
-                if not verify_password(
-                    password, account.get("salt", ""),
-                    account.get("password_hash", "")
-                ):
-                    messagebox.showerror(
-                        "Login failed", "Incorrect password.", parent=self.root
-                    )
-                    continue
+                    error_var.set("Could not save your account. Please try again.")
+                    return "break"
+            elif account is None or not verify_password(
+                password, account.get("salt", ""), account.get("password_hash", "")
+            ):
+                error_var.set("Username or password is incorrect.")
+                password_var.set("")
+                password_entry.focus_set()
+                return "break"
 
             self.account_key = key
             self.player_name = account.get("username", username)
             self.account_authenticated = True
+            if remember_var.get():
+                if not save_login_session(key):
+                    clear_login_session()
+                    session_warning[0] = True
+            else:
+                if not clear_login_session():
+                    session_warning[0] = True
+            dialog.result = True
+            dialog.destroy()
+            return "break"
+
+        submit_button = tk.Button(
+            card, command=submit, bg=CYAN, fg="#07121d",
+            activebackground="#7af5eb", activeforeground="#07121d",
+            relief="flat", cursor="hand2", font=("Segoe UI", 10, "bold")
+        )
+        submit_button.pack(fill="x", padx=44, pady=(8, 9), ipady=9)
+        switch_button = tk.Button(
+            card, command=lambda: show_mode(
+                "signup" if dialog.mode == "login" else "login"
+            ),
+            bg="#101a2d", fg=CYAN, activebackground="#101a2d",
+            activeforeground=WHITE, relief="flat", cursor="hand2",
+            font=("Segoe UI", 9, "bold")
+        )
+        switch_button.pack(pady=(2, 8))
+        tk.Button(
+            card, text="CANCEL", command=dialog.destroy,
+            bg="#101a2d", fg=MUTED, activebackground="#101a2d",
+            activeforeground=WHITE, relief="flat", cursor="hand2",
+            font=("Segoe UI", 8, "bold")
+        ).pack(pady=(0, 17))
+
+        dialog.result = False
+        dialog.bind("<Return>", submit)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        show_mode("login")
+        username_entry.focus_set()
+        self.root.wait_window(dialog)
+
+        if dialog.result:
+            if session_warning[0]:
+                messagebox.showwarning(
+                    "Session not saved",
+                    "You are signed in, but this device could not update its remembered session.",
+                    parent=self.root,
+                )
             self.set_message(f"WELCOME, {self.player_name.upper()}")
             return True
+        return False
+
+    def restore_login_session(self):
+        account_key = load_login_session()
+        account = self.accounts.get(account_key) if account_key else None
+        if account is None:
+            if account_key:
+                clear_login_session()
+            return
+        self.account_key = account_key
+        self.player_name = account.get("username", account_key)
+        self.account_authenticated = True
 
     # -------------------------------------------------------------------
     # Account achievements
@@ -1513,9 +1708,10 @@ class ArenaGame:
         self.account_key = None
         self.player_name = ""
         self.account_authenticated = False
+        session_cleared = clear_login_session()
         self.shop_open = False
         self.state = "menu"
-        self.set_message("LOGGED OUT")
+        self.set_message("LOGGED OUT" if session_cleared else "SESSION COULD NOT BE CLEARED")
         self.draw()
 
     def save_score(self):
@@ -1536,11 +1732,11 @@ class ArenaGame:
             print("Your score could not be saved.")
 
     def save_checkpoint(self, mark_complete=True):
-        # Shop actions must save permanent inventory without moving the
-        # five-wave checkpoint forward.
+        """Persist current account progress after a checkpoint boss is defeated."""
         self.persist_account_progress()
         if mark_complete:
             self.level.checkpoint_spawn_number = None
+            self.set_message("CHECKPOINT SAVED!")
         return True
 
     def close_game(self):
@@ -1588,20 +1784,29 @@ class ArenaGame:
     def start_game(self, _event=None):
         if self.state not in ("menu", "gameover"):
             return
-        if not self.account_authenticated:
-            if not self.authenticate_account():
-                return
+
+        if not self.account_authenticated and not self.authenticate_account():
+            return
 
         account = self.accounts.get(self.account_key, {})
-        checkpoint = account.get("checkpoint", {"wave": 1})
+        checkpoint = account.get("checkpoint", {})
         if not isinstance(checkpoint, dict):
-            checkpoint = {"wave": 1}
+            checkpoint = {}
         saved_wave = checkpoint.get("wave", 1)
         if not isinstance(saved_wave, int) or isinstance(saved_wave, bool) or saved_wave < 1:
             saved_wave = 1
 
+        if saved_wave > 1:
+            if not messagebox.askyesno(
+                "Continue game", f"Continue from Wave {saved_wave}?",
+                parent=self.root,
+            ):
+                saved_wave = 1
+                checkpoint = {"wave": 1, "score": 0, "kills": 0, "health": 100, "ammo": []}
+
         self.player = Player()
         self.load_achievement_data(account)
+
         raw_upgrades = account.get("upgrade_levels", {})
         self.upgrade_levels = {}
         if isinstance(raw_upgrades, dict):
@@ -1612,13 +1817,14 @@ class ArenaGame:
                     continue
                 if 0 <= weapon_id < len(self.player.weapons) and isinstance(levels, dict):
                     self.upgrade_levels[weapon_id] = {
-                        stat: max(0, min(5, int(levels.get(stat, 0))))
+                        stat: max(0, min(5, value))
                         for stat in ("damage", "magazine", "reload", "fire_rate")
-                        if isinstance(levels.get(stat, 0), int)
+                        if isinstance((value := levels.get(stat, 0)), int) and not isinstance(value, bool)
                     }
         self.apply_all_weapon_upgrades()
-        self.player.money = max(0, account.get("money", 0)) if isinstance(account.get("money", 0), int) else 0
 
+        money = account.get("money", 0)
+        self.player.money = max(0, money) if isinstance(money, int) and not isinstance(money, bool) else 0
         saved_owned = account.get("owned_weapon_indices", [0])
         if isinstance(saved_owned, list):
             self.player.owned_weapon_indices = {
@@ -1637,27 +1843,26 @@ class ArenaGame:
         if saved_wave >= ABSOLUTE_POWER_WAVE:
             self.activate_absolute_power(silent=True)
 
-        for field in ("score", "kills"):
-            value = checkpoint.get(field, 0)
-            setattr(
-                self.player, field,
-                value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
-            )
-        health = checkpoint.get("health", self.player.max_health)
-        if isinstance(health, (int, float)) and not isinstance(health, bool):
-            self.player.health = clamp(health, 1, self.player.max_health)
-
-        ammo_data = checkpoint.get("ammo", [])
-        if isinstance(ammo_data, list):
-            for weapon, ammo in zip(self.player.weapons, ammo_data):
-                if isinstance(ammo, int) and not isinstance(ammo, bool):
-                    weapon.ammo = clamp(ammo, 0, weapon.magazine_size)
+        if saved_wave > 1:
+            for field in ("score", "kills"):
+                value = checkpoint.get(field, 0)
+                setattr(self.player, field, value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0)
+            health = checkpoint.get("health", self.player.max_health)
+            if isinstance(health, (int, float)) and not isinstance(health, bool):
+                self.player.health = clamp(health, 1, self.player.max_health)
+            ammo_data = checkpoint.get("ammo", [])
+            if isinstance(ammo_data, list):
+                for weapon, ammo in zip(self.player.weapons, ammo_data):
+                    if isinstance(ammo, int) and not isinstance(ammo, bool):
+                        weapon.ammo = clamp(ammo, 0, weapon.magazine_size)
 
         self.level = Level(wave=saved_wave, checkpoint_done=True)
         self.achievement_stats["kills"] = max(self.achievement_stats.get("kills", 0), self.player.kills)
         self.achievement_stats["best_wave"] = max(self.achievement_stats.get("best_wave", 1), saved_wave)
         self.wave_start_health = self.player.health
+        self.player.took_damage_this_wave = False
         self.check_achievements()
+
         self.enemies.clear()
         self.bullets.clear()
         self.explosions.clear()
@@ -1668,9 +1873,11 @@ class ArenaGame:
         self.boss_pickup_timer = 4.0
         self.score_saved = False
         self.shop_open = False
+        self.achievements_open = False
         self.state = "playing"
         self.last_time = time.perf_counter()
         self.persist_account_progress()
+        self.draw()
 
     def on_key_down(self, event):
         key = event.keysym.lower()
@@ -1679,14 +1886,13 @@ class ArenaGame:
         if self.shop_open:
             index = self.shop_selected
             row, column = divmod(index, 2)
-
             if key in ("escape", "b"):
                 if self.shop_page == "home":
                     self.shop_open = False
                 else:
                     self.shop_page = "home"
             elif self.shop_page == "home":
-                if key in ("1", "b"):
+                if key == "1":
                     self.shop_page = "buy"
                 elif key in ("2", "u", "return", "kp_enter"):
                     self.shop_page = "upgrade"
@@ -1696,26 +1902,32 @@ class ArenaGame:
                 elif key in ("right", "d"):
                     self.cycle_upgrade_weapon(1)
                 elif key in ("1", "2", "3", "4"):
-                    self.purchase_upgrade(("damage", "magazine", "reload", "fire_rate")[int(key)-1])
+                    self.purchase_upgrade(("damage", "magazine", "reload", "fire_rate")[int(key) - 1])
             elif key in ("up", "w"):
                 row = max(0, row - 1)
                 self.shop_selected = row * 2 + column
             elif key in ("down", "s"):
                 row = min(4, row + 1)
-                self.shop_selected = row * 2 + column
+                self.shop_selected = min(row * 2 + column, len(self.player.weapons) - 1)
             elif key in ("left", "a"):
                 self.shop_selected = row * 2
             elif key in ("right", "d"):
                 self.shop_selected = min(row * 2 + 1, len(self.player.weapons) - 1)
             elif key in ("return", "kp_enter"):
                 self.buy_or_equip_selected()
+            self.draw()
+            return "break"
+
+        if key == "m" and self.state == "menu":
+            self.selected_mode = "doomsday" if self.selected_mode == "classic" else "classic"
+            self.set_message("DOOMSDAY MODE SELECTED" if self.selected_mode == "doomsday" else "CLASSIC MODE SELECTED")
+            self.draw()
             return "break"
 
         if key == "h" and self.achievements_open:
             self.achievements_open = False
             self.draw()
             return "break"
-
         if key == "h" and self.state in ("playing", "paused", "menu", "gameover"):
             if not self.account_authenticated:
                 self.set_message("LOG IN TO VIEW ACCOUNT ACHIEVEMENTS")
@@ -1724,14 +1936,14 @@ class ArenaGame:
                 self.shop_open = False
                 self.draw()
             return "break"
-
         if key == "b" and self.state == "playing":
             self.shop_open = True
             self.shop_page = "home"
             self.shop_selected = self.player.weapon_index
             self.mouse_down = False
+            self.draw()
             return "break"
-        elif key == "r" and self.state == "playing":
+        if key == "r" and self.state == "playing":
             if self.player.weapon.reload():
                 self.set_message("RELOADING...")
         elif key == "q" and self.state == "playing":
@@ -1741,6 +1953,7 @@ class ArenaGame:
             self.place_mine()
         elif key == "p":
             self.toggle_pause()
+        return None
 
     def on_key_up(self, event):
         self.keys.discard(event.keysym.lower())
@@ -2589,6 +2802,13 @@ class ArenaGame:
             if self.level.wave % 5 == 0:
                 self.save_account_checkpoint(self.level.wave + 1)
             self.level.begin_next_wave()
+            unlocked_name = player.unlock_weapons_for_wave(self.level.wave)
+            if unlocked_name and self.level.wave == MINE_UNLOCK_WAVE:
+                self.set_message(
+                    f"NEW WEAPON: {unlocked_name}  |  MINES UNLOCKED (E)"
+                )
+            elif unlocked_name:
+                self.set_message(f"NEW WEAPON UNLOCKED: {unlocked_name}")
             self.wave_start_health = self.player.health
             self.player.took_damage_this_wave = False
             if self.level.wave == MINE_UNLOCK_WAVE:
@@ -2608,17 +2828,27 @@ class ArenaGame:
     # -----------------------------------------------------------------------
 
     def draw_background(self):
-        self.canvas.create_rectangle(
-            0, 0, WIDTH, HEIGHT,
-            fill=BG,
-            outline=""
-        )
-
-        for x in range(0, WIDTH, 40):
-            self.canvas.create_line(x, 64, x, HEIGHT, fill=GRID)
-
-        for y in range(80, HEIGHT, 40):
-            self.canvas.create_line(0, y, WIDTH, y, fill=GRID)
+        c = self.canvas
+        if self.selected_mode == "doomsday":
+            c.create_rectangle(0, 0, WIDTH, HEIGHT, fill="#17101d", outline="")
+            # Battleworld: fractured red sky, dark mountains and glowing terrain.
+            c.create_rectangle(0, 64, WIDTH, HEIGHT, fill="#241525", outline="")
+            c.create_polygon(0, 250, 150, 135, 270, 245, 410, 120, 570, 245, 760, 145, 960, 255, 960, 640, 0, 640,
+                             fill="#301c2c", outline="#713247", width=2)
+            c.create_polygon(0, 420, 190, 330, 330, 430, 520, 315, 700, 430, 850, 345, 960, 400, 960, 640, 0, 640,
+                             fill="#1d1727", outline="#a0444b", width=2)
+            for x in range(30, WIDTH, 95):
+                c.create_line(x, 64, x + 30, HEIGHT, fill="#43243a", width=1)
+            for y in range(125, HEIGHT, 75):
+                c.create_line(0, y, WIDTH, y + 18, fill="#3a2235", width=1)
+            c.create_oval(720, 78, 880, 238, fill="#7b263c", outline="#d65b57", width=4)
+            c.create_text(800, 158, text="X", fill="#f5a16b", font=("Segoe UI", 48, "bold"))
+        else:
+            c.create_rectangle(0, 0, WIDTH, HEIGHT, fill=BG, outline="")
+            for x in range(0, WIDTH, 40):
+                c.create_line(x, 64, x, HEIGHT, fill=GRID)
+            for y in range(80, HEIGHT, 40):
+                c.create_line(0, y, WIDTH, y, fill=GRID)
 
         # Subtle corner decorations.
         self.canvas.create_oval(
@@ -2647,16 +2877,16 @@ class ArenaGame:
 
         c.create_text(
             22, 19,
-            text="ARENA",
-            fill=CYAN,
+            text=("DOOMSDAY" if self.selected_mode == "doomsday" else "ARENA"),
+            fill=("#ff786b" if self.selected_mode == "doomsday" else CYAN),
             anchor="w",
             font=("Segoe UI", 17, "bold")
         )
 
         c.create_text(
             22, 43,
-            text="OPS  /  SURVIVAL PROTOCOL",
-            fill=MUTED,
+            text=("BATTLEWORLD  /  LAST STAND" if self.selected_mode == "doomsday" else "OPS  /  SURVIVAL PROTOCOL"),
+            fill=("#d89b91" if self.selected_mode == "doomsday" else MUTED),
             anchor="w",
             font=("Segoe UI", 7, "bold")
         )
@@ -2913,54 +3143,93 @@ class ArenaGame:
         c.create_oval(ex - 8, ey - 8, ex + 8, ey + 8, fill=eye_color, outline=WHITE, width=2)
         c.create_oval(ex - 3, ey - 3, ex + 3, ey + 3, fill=WHITE, outline="")
 
+    def draw_funko_character(self, x, y, size, character):
+        """Draw a compact, original Funko-like character portrait using Tkinter shapes only."""
+        c = self.canvas
+        designs = {
+            "DOCTOR DOOM": ("#245b3b", "#b8c2c6", "#173d2b", "#d8e0df"),
+            "IRON MAN": ("#c52d32", "#e6b83f", "#7b1e2b", "#fff0a8"),
+            "CAPTAIN AMERICA": ("#24528d", "#d7e5f3", "#b73536", "#ffffff"),
+            "THOR": ("#8b9aaa", "#d9b36b", "#344b70", "#f4f4f0"),
+            "HULK": ("#4d9b55", "#4d9b55", "#355f3a", "#f1f0d7"),
+            "SPIDER-MAN": ("#bd3038", "#bd3038", "#1c355c", "#ffffff"),
+            "BLACK WIDOW": ("#292d38", "#b75c36", "#171b25", "#f0e2d5"),
+            "SCARLET WITCH": ("#8d2946", "#d9b2a7", "#5c1834", "#f5d6d4"),
+            "HAWKEYE": ("#4b426f", "#c69b76", "#29263f", "#f2e7d9"),
+        }
+        hood, face, suit, eye = designs.get(character, ("#47536b", "#c99775", "#26364e", "#ffffff"))
+        r = size
+        # Small body and oversized rounded head.
+        c.create_oval(x-r*0.68, y+r*0.35, x+r*0.68, y+r*1.55, fill=suit, outline="#11131b", width=max(1, int(r*0.10)))
+        c.create_oval(x-r*1.02, y-r*1.12, x+r*1.02, y+r*0.78, fill=hood, outline="#11131b", width=max(1, int(r*0.10)))
+        c.create_oval(x-r*0.79, y-r*0.83, x+r*0.79, y+r*0.63, fill=face, outline="#11131b", width=1)
+        # Hair/helmet silhouettes and recognizable costume marks.
+        if character == "DOCTOR DOOM":
+            c.create_polygon(x-r*.82,y-r*.52, x-r*.7,y-r*1.1, x+r*.7,y-r*1.1, x+r*.82,y-r*.52, fill=hood, outline="#11131b")
+            c.create_rectangle(x-r*.63,y-r*.17,x+r*.63,y+r*.24, fill="#89969b", outline="#38444a", width=1)
+            c.create_line(x-r*.48,y-r*.03,x-r*.12,y-r*.03, fill="#202b31", width=max(2,int(r*.11)))
+            c.create_line(x+r*.12,y-r*.03,x+r*.48,y-r*.03, fill="#202b31", width=max(2,int(r*.11)))
+            c.create_polygon(x-r*.18,y+r*.12,x+r*.18,y+r*.12,x,y+r*.43, fill="#59666b", outline="#303b40")
+            c.create_line(x-r*.35,y+r*.51,x+r*.35,y+r*.51, fill="#303b40", width=2)
+        elif character == "IRON MAN":
+            c.create_polygon(x-r*.8,y-r*.3,x-r*.68,y-r*.95,x+r*.68,y-r*.95,x+r*.8,y-r*.3, fill="#d5a83b", outline="#6f2425")
+            c.create_oval(x-r*.54,y-r*.18,x-r*.12,y+r*.02,fill="#8eeaff",outline="#fff2bd")
+            c.create_oval(x+r*.12,y-r*.18,x+r*.54,y+r*.02,fill="#8eeaff",outline="#fff2bd")
+            c.create_polygon(x-r*.16,y+r*.1,x+r*.16,y+r*.1,x+r*.1,y+r*.48,x-r*.1,y+r*.48,fill="#e2e8e8",outline="#7a3430")
+        elif character == "CAPTAIN AMERICA":
+            c.create_polygon(x-r*.85,y-r*.35,x-r*.75,y-r*1.05,x+r*.75,y-r*1.05,x+r*.85,y-r*.35,fill="#244e91",outline="#d7e5f3")
+            c.create_text(x,y-r*.72,text="A",fill="#ffffff",font=("Segoe UI",max(7,int(r*.65)),"bold"))
+            c.create_oval(x-r*.55,y-r*.12,x-r*.12,y+r*.12,fill=eye,outline="")
+            c.create_oval(x+r*.12,y-r*.12,x+r*.55,y+r*.12,fill=eye,outline="")
+        elif character == "THOR":
+            c.create_oval(x-r*.88,y-r*1.02,x-r*.42,y-r*.35,fill="#d8dce2",outline="#66717e")
+            c.create_oval(x+r*.42,y-r*1.02,x+r*.88,y-r*.35,fill="#d8dce2",outline="#66717e")
+            c.create_oval(x-r*.48,y-r*.15,x-r*.12,y+r*.08,fill="#ffffff",outline="")
+            c.create_oval(x+r*.12,y-r*.15,x+r*.48,y+r*.08,fill="#ffffff",outline="")
+            c.create_line(x-r*.35,y+r*.48,x+r*.35,y+r*.48,fill="#5a332b",width=2)
+        elif character == "HULK":
+            c.create_polygon(x-r*.9,y-r*.3,x-r*.9,y-r*1.0,x-r*.3,y-r*.8,x+r*.3,y-r*.8,x+r*.9,y-r*1.0,x+r*.9,y-r*.3,fill="#315c37",outline="#172b1d")
+            c.create_oval(x-r*.5,y-r*.1,x-r*.1,y+r*.1,fill="#f4f0d6",outline="")
+            c.create_oval(x+r*.1,y-r*.1,x+r*.5,y+r*.1,fill="#f4f0d6",outline="")
+            c.create_line(x-r*.32,y+r*.48,x+r*.32,y+r*.48,fill="#34231e",width=3)
+        elif character == "SPIDER-MAN":
+            c.create_line(x-r*.7,y-r*.7,x+r*.7,y+r*.55,fill="#142c50",width=1)
+            c.create_line(x+r*.7,y-r*.7,x-r*.7,y+r*.55,fill="#142c50",width=1)
+            c.create_oval(x-r*.62,y-r*.18,x-r*.08,y+r*.13,fill="#ffffff",outline="#13253e",width=2)
+            c.create_oval(x+r*.08,y-r*.18,x+r*.62,y+r*.13,fill="#ffffff",outline="#13253e",width=2)
+        elif character == "BLACK WIDOW":
+            c.create_oval(x-r*.95,y-r*1.08,x+r*.95,y-r*.25,fill="#a94c2e",outline="#321c1b")
+            c.create_oval(x-r*.5,y-r*.12,x-r*.12,y+r*.1,fill=eye,outline="")
+            c.create_oval(x+r*.12,y-r*.12,x+r*.5,y+r*.1,fill=eye,outline="")
+        elif character == "SCARLET WITCH":
+            c.create_polygon(x-r*.85,y-r*.15,x-r*.75,y-r*1.15,x-r*.3,y-r*.8,x,y-r*1.25,x+r*.3,y-r*.8,x+r*.75,y-r*1.15,x+r*.85,y-r*.15,fill="#7d203e",outline="#3b1429")
+            c.create_oval(x-r*.5,y-r*.12,x-r*.12,y+r*.1,fill="#f7d8d2",outline="")
+            c.create_oval(x+r*.12,y-r*.12,x+r*.5,y+r*.1,fill="#f7d8d2",outline="")
+        else:
+            c.create_oval(x-r*.5,y-r*.12,x-r*.12,y+r*.1,fill=eye,outline="")
+            c.create_oval(x+r*.12,y-r*.12,x+r*.5,y+r*.1,fill=eye,outline="")
+        # Large glossy pupils / cute expression (except Doom's metal mask).
+        if character != "DOCTOR DOOM":
+            c.create_oval(x-r*.30,y-r*.02,x-r*.19,y+r*.09,fill="#171923",outline="")
+            c.create_oval(x+r*.19,y-r*.02,x+r*.30,y+r*.09,fill="#171923",outline="")
+            c.create_arc(x-r*.25,y+r*.15,x+r*.25,y+r*.48,start=200,extent=140,style=tk.ARC,outline="#402b2b",width=2)
+        c.create_text(x, y+r*1.72, text=character, fill="#fff0d6", font=("Segoe UI", max(6,int(r*.38)), "bold"))
+
     def draw_player(self):
         c = self.canvas
         p = self.player
-
-        angle = math.atan2(
-            self.mouse_y - p.y,
-            self.mouse_x - p.x
-        )
-
-        c.create_oval(
-            p.x - 18, p.y - 18,
-            p.x + 18, p.y + 18,
-            fill="#183f50",
-            outline=CYAN,
-            width=2
-        )
-
-        c.create_oval(
-            p.x - 7, p.y - 7,
-            p.x + 7, p.y + 7,
-            fill=CYAN,
-            outline=""
-        )
-
-        c.create_line(
-            p.x, p.y,
-            p.x + math.cos(angle) * 28,
-            p.y + math.sin(angle) * 28,
-            fill=WHITE,
-            width=5,
-            capstyle=tk.ROUND
-        )
-
-        c.create_oval(
-            p.x - 25, p.y - 25,
-            p.x + 25, p.y + 25,
-            outline="#285e69",
-            width=1
-        )
-
-        # Golden aura while Absolute Power is active.
+        angle = math.atan2(self.mouse_y - p.y, self.mouse_x - p.x)
+        if self.selected_mode == "doomsday":
+            self.draw_funko_character(p.x, p.y-5, 23, "DOCTOR DOOM")
+            c.create_line(p.x, p.y+8, p.x + math.cos(angle)*34, p.y + math.sin(angle)*34,
+                          fill="#d7e0e0", width=5, capstyle=tk.ROUND)
+        else:
+            c.create_oval(p.x-18,p.y-18,p.x+18,p.y+18,fill="#183f50",outline=CYAN,width=2)
+            c.create_oval(p.x-7,p.y-7,p.x+7,p.y+7,fill=CYAN,outline="")
+            c.create_line(p.x,p.y,p.x+math.cos(angle)*28,p.y+math.sin(angle)*28,fill=WHITE,width=5,capstyle=tk.ROUND)
+            c.create_oval(p.x-25,p.y-25,p.x+25,p.y+25,outline="#285e69",width=1)
         if p.absolute_power:
-            c.create_oval(
-                p.x - 32, p.y - 32,
-                p.x + 32, p.y + 32,
-                outline=GOLD,
-                width=2
-            )
+            c.create_oval(p.x-32,p.y-32,p.x+32,p.y+32,outline=GOLD,width=2)
 
     def draw_overlay(self):
         self.canvas.create_rectangle(
@@ -3101,27 +3370,22 @@ class ArenaGame:
                     c.create_oval(enemy.x-r-9, enemy.y-r-9, enemy.x+r+9, enemy.y+r+9, outline=GOLD, width=3)
                     c.create_text(enemy.x, enemy.y-r-20, text="CHECKPOINT", fill=GOLD, font=("Segoe UI", 8, "bold"))
 
-                if getattr(enemy, "is_boss", False) and enemy.cfg["name"] == "WARDEN":
+                if self.selected_mode == "doomsday":
+                    if getattr(enemy, "is_boss", False):
+                        boss_roster = ["IRON MAN", "THOR", "HULK", "SCARLET WITCH"]
+                        char_name = boss_roster[(self.level.wave // 10 - 1) % len(boss_roster)]
+                    else:
+                        roster = ["CAPTAIN AMERICA", "SPIDER-MAN", "BLACK WIDOW", "HAWKEYE", "SCARLET WITCH"]
+                        char_name = roster[self.enemies.index(enemy) % len(roster)]
+                    self.draw_funko_character(enemy.x, enemy.y-2, max(13, min(22, r+5)), char_name)
+                elif getattr(enemy, "is_boss", False) and enemy.cfg["name"] == "WARDEN":
                     self.draw_warden(enemy)
                 else:
-                    c.create_oval(
-                        enemy.x - r,
-                        enemy.y - r,
-                        enemy.x + r,
-                        enemy.y + r,
-                        fill=enemy.body_fill if getattr(enemy, "is_boss", False) else "#48243c",
-                        outline=enemy.color if getattr(enemy, "is_boss", False) else PINK,
-                        width=3 if getattr(enemy, "is_boss", False) else 2
-                    )
-
-                    c.create_oval(
-                        enemy.x - 5,
-                        enemy.y - 5,
-                        enemy.x + 5,
-                        enemy.y + 5,
-                        fill=PINK,
-                        outline=""
-                    )
+                    c.create_oval(enemy.x-r,enemy.y-r,enemy.x+r,enemy.y+r,
+                                  fill=enemy.body_fill if getattr(enemy,"is_boss",False) else "#48243c",
+                                  outline=enemy.color if getattr(enemy,"is_boss",False) else PINK,
+                                  width=3 if getattr(enemy,"is_boss",False) else 2)
+                    c.create_oval(enemy.x-5,enemy.y-5,enemy.x+5,enemy.y+5,fill=PINK,outline="")
 
                 # Tiny health strip.
                 c.create_rectangle(
@@ -3193,22 +3457,22 @@ class ArenaGame:
 
             c.create_text(
                 WIDTH / 2.8, 190,
-                text="paintball",
-                fill=WHITE,
+                text=("MARVEL  /  DOOMSDAY" if self.selected_mode == "doomsday" else "paintball"),
+                fill=("#ffb08d" if self.selected_mode == "doomsday" else WHITE),
                 font=("Segoe UI", 42, "bold")
             )
 
             c.create_text(
                 WIDTH / 2.8, 235,
-                text="A PYTHON OOP SURVIVAL GAME",
-                fill=CYAN,
+                text=("BATTLEWORLD SURVIVAL  •  FUNKO HERO MODE" if self.selected_mode == "doomsday" else "A PYTHON OOP SURVIVAL GAME"),
+                fill=("#ff786b" if self.selected_mode == "doomsday" else CYAN),
                 font=("Segoe UI", 11, "bold")
             )
 
             # Keep menu instructions clear of the leaderboard panel.
             c.create_text(
                 350, 320,
-                text="SURVIVE THE WAVES. COLLECT SUPPLIES. KEEP MOVING.",
+                text=("DOCTOR DOOM FACES THE AVENGERS ON BATTLEWORLD." if self.selected_mode == "doomsday" else "SURVIVE THE WAVES. COLLECT SUPPLIES. KEEP MOVING."),
                 fill=MUTED,
                 font=("Segoe UI", 9)
             )
@@ -3229,10 +3493,14 @@ class ArenaGame:
 
             c.create_text(
                 350, 490,
-                text="PRESS ENTER TO DEPLOY",
+                text=("PRESS ENTER TO ENTER BATTLEWORLD" if self.selected_mode == "doomsday" else "PRESS ENTER TO DEPLOY"),
                 fill=GOLD,
                 font=("Segoe UI", 14, "bold")
             )
+
+            c.create_text(350, 458, text=("MODE: DOOMSDAY  •  PRESS M TO SWITCH" if self.selected_mode == "doomsday" else "MODE: CLASSIC  •  PRESS M FOR DOOMSDAY"),
+                          fill="#ff9b83" if self.selected_mode == "doomsday" else CYAN,
+                          font=("Segoe UI", 9, "bold"))
 
             account_label = (
                 f"LOG OUT  •  {self.player_name}"
@@ -3307,9 +3575,9 @@ class ArenaGame:
 
             c.create_text(
                 350, 430,
-                text="PRESS ENTER TO CONTINUE FROM CHECKPOINT",
+                text="PRESS ENTER TO TRY AGAIN",
                 fill=GOLD,
-                font=("Segoe UI", 10, "bold")
+                font=("Segoe UI", 12, "bold")
             )
 
             account_label = (
